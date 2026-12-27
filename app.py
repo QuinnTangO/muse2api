@@ -486,6 +486,8 @@ def _renew_and_persist(acc_id: str, wake_vm: bool = True, force: bool = False) -
                                  ok=True if res.get("ok") else acc.get("ok"),
                                  synced_at=int(now))
             ot_tag = " · 免密续签30天" if res.get("one_tap_renewed") else ""
+            if res.get("auth_check_rotated"):
+                ot_tag += " · auth/check续期30天"
             store.touch_keepalive(acc_id, True, f"会话正常{ot_tag} (VM: {res.get('vm_state') or 'RUNNING'})")
     except MuseAuthError as exc:
         store.mark(acc_id, False, str(exc))
@@ -1341,11 +1343,89 @@ def media_url(name: str) -> str:
 
 
 # ------------------------- cookie 解析 -------------------------
+def parse_cookie_export(text: str) -> tuple[dict[str, str], dict[str, int]] | None:
+    """Cookie-Editor / EditThisCookie 的 JSON 导出 → (cookies, expires)。
+
+    支持 `[{"name": "...", "value": "...", "domain": ".muse.ai", "expirationDate": ...}, ...]`
+    这样的数组（也接受单个对象）。只保留 muse.ai 域下的 cookie，instagram/facebook 等其它域忽略。
+    不是这种导出格式时返回 None。
+    """
+    s = (text or "").strip()
+    if not s or s[0] not in "[{":
+        return None
+    try:
+        obj = json.loads(s)
+    except Exception:  # noqa: BLE001
+        return None
+    if isinstance(obj, dict):
+        obj = [obj]
+    if not isinstance(obj, list) or not obj:
+        return None
+    if not all(isinstance(it, dict) and "name" in it and "value" in it for it in obj):
+        return None
+    cookies: dict[str, str] = {}
+    expires: dict[str, int] = {}
+    for it in obj:
+        name = str(it.get("name") or "").strip()
+        if not name:
+            continue
+        domain = str(it.get("domain") or "").strip().lower()
+        if domain and domain != "muse.ai" and not domain.endswith(".muse.ai"):
+            continue
+        value = it.get("value")
+        if value is None:
+            continue
+        cookies[name] = str(value)
+        exp = it.get("expirationDate")
+        if isinstance(exp, (int, float)) and exp > 0:
+            expires[name] = int(exp)
+    if not cookies:
+        return None
+    return cookies, expires
+
+
+def _split_cookie_exports(text: str) -> list[str]:
+    """把粘贴的多个 JSON 导出块（每个数组一个账号，可跨行）切出来。"""
+    blocks: list[str] = []
+    buf: list[str] = []
+    depth = 0
+    in_str = False
+    esc = False
+    for ch in text:
+        if depth == 0 and ch != "[":
+            continue
+        buf.append(ch)
+        if in_str:
+            if esc:
+                esc = False
+            elif ch == "\\":
+                esc = True
+            elif ch == '"':
+                in_str = False
+            continue
+        if ch == '"':
+            in_str = True
+        elif ch in "[{":
+            depth += 1
+        elif ch in "]}":
+            depth -= 1
+            if depth == 0:
+                blocks.append("".join(buf))
+                buf = []
+    return blocks
+
+
 def parse_cookie_text(text: str) -> dict[str, str]:
-    """把 `a=1; b=2` / JSON / Set-Cookie 行解析成 dict。"""
+    """把 `a=1; b=2` / JSON / Set-Cookie 行解析成 dict。
+
+    也接受 Cookie-Editor / EditThisCookie 导出的 JSON 数组（见 parse_cookie_export）。
+    """
     text = (text or "").strip()
     if not text:
         return {}
+    exported = parse_cookie_export(text)
+    if exported:
+        return exported[0]
     if text.startswith("{"):
         import json
         try:
@@ -1366,10 +1446,20 @@ def parse_cookie_text(text: str) -> dict[str, str]:
     return out
 
 
-def parse_batch(text: str) -> list[tuple[str, dict]]:
-    """批量导入：每行 `标签 | cookie串`，标签可省略。"""
-    out: list[tuple[str, dict]] = []
-    for raw in (text or "").splitlines():
+def parse_batch(text: str) -> list[tuple[str, dict, dict]]:
+    """批量导入：每行 `标签 | cookie串`，标签可省略。
+
+    也接受 Cookie-Editor / EditThisCookie 导出的 JSON 数组（一个数组一个账号，可粘贴多个）。
+    """
+    raw_text = (text or "").strip()
+    if not raw_text:
+        return []
+    if raw_text.startswith("["):
+        exported = [parse_cookie_export(b) for b in _split_cookie_exports(raw_text)]
+        if exported and all(exported):
+            return [("", ck, exp) for ck, exp in exported]
+    out: list[tuple[str, dict, dict]] = []
+    for raw in raw_text.splitlines():
         line = raw.strip()
         if not line or line.startswith("#"):
             continue
@@ -1379,9 +1469,13 @@ def parse_batch(text: str) -> list[tuple[str, dict]]:
             head, tail = line.split("|", 1)
             if "=" not in head:          # `|` 出现在 cookie 里时不算分隔符
                 label, body = head.strip(), tail.strip()
-        cookies = parse_cookie_text(body)
+        exported = parse_cookie_export(body)
+        if exported:
+            cookies, expires = exported
+        else:
+            cookies, expires = parse_cookie_text(body), {}
         if cookies:
-            out.append((label, cookies))
+            out.append((label, cookies, expires))
     return out
 
 
@@ -2739,18 +2833,28 @@ def add_account(req: AccountRequest, _=Depends(auth)):
     seen: list[dict] = []          # 本次导入的所有 cookie，用来检查核心项是否齐全
 
     if req.batch:
-        for label, cookies in parse_batch(req.batch):
-            acc = store.add_account(cookies, label)
+        parsed = parse_batch(req.batch)
+        for label, cookies, expires in parsed:
+            if not label and req.label and len(parsed) == 1:
+                label = req.label          # JSON 导出等无标签的批量：单条时沿用标签输入框
+            acc = store.add_account(cookies, label, cookies_exp=expires)
             seen.append(cookies)
             added.append({"id": acc["id"], "label": acc["label"],
                           "cookie_count": len(cookies),
                           "expires_at": acc.get("expires_at")})
 
     cookies = dict(req.cookies)
+    expires = dict(req.expires)
     if req.cookie_header:
-        cookies.update(parse_cookie_text(req.cookie_header))
+        exported = parse_cookie_export(req.cookie_header)
+        if exported:
+            cookies.update(exported[0])
+            for name, ts in exported[1].items():
+                expires.setdefault(name, ts)
+        else:
+            cookies.update(parse_cookie_text(req.cookie_header))
     if cookies:
-        acc = store.add_account(cookies, req.label, cookies_exp=req.expires)
+        acc = store.add_account(cookies, req.label, cookies_exp=expires)
         seen.append(cookies)
         added.append({"id": acc["id"], "label": acc["label"],
                       "cookie_count": len(cookies),
@@ -2928,12 +3032,18 @@ async def relogin_account(aid: str, _=Depends(auth)):
 def update_cookies(aid: str, payload: dict = Body(...), _=Depends(auth)):
     """更新某个账号的 cookie（用于会话过期后补新 cookie）。"""
     cookies = dict(payload.get("cookies") or {})
-    if payload.get("cookie_header"):
-        cookies.update(parse_cookie_text(payload["cookie_header"]))
-    if not cookies:
-        raise HTTPException(400, "未解析到 cookie")
     exp = {k: int(v) for k, v in (payload.get("expires") or {}).items()
            if _pos(v)}
+    if payload.get("cookie_header"):
+        exported = parse_cookie_export(payload["cookie_header"])
+        if exported:
+            cookies.update(exported[0])
+            for name, ts in exported[1].items():
+                exp.setdefault(name, ts)
+        else:
+            cookies.update(parse_cookie_text(payload["cookie_header"]))
+    if not cookies:
+        raise HTTPException(400, "未解析到 cookie")
     # 补入的是「全新会话」的 cookie，有效期估算锚点必须重置到当下，
     # 否则会沿用旧会话的锚点，把剩余天数算少。
     acc = store.update_account(aid, cookies=cookies, ok=None,
@@ -3303,6 +3413,8 @@ def _probe_account_sync(aid: str, check_quota: bool = False) -> dict:
             )
             vm_state = res.get("vm_state") or "RUNNING"
             ot_note = "免密续签30天 · " if res.get("one_tap_renewed") else ""
+            if res.get("auth_check_rotated"):
+                ot_note += "auth/check续期30天 · "
             store.touch_keepalive(aid, True, f"会话有效 · {ot_note}自动保活 (VM: {vm_state})")
             quota = acc.get("quota")
             if check_quota and GEN_LOCK.acquire(blocking=False):

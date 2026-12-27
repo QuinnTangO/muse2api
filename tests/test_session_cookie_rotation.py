@@ -44,9 +44,14 @@ def fake_session_server(rotate_to=NEW, status="unavailable"):
     return get, seen
 
 
+def fake_auth_check(*args, **kwargs):
+    """POST /api/auth/check 桩：无 Set-Cookie，不影响会话轮换断言。"""
+    return response({"ok": True})
+
+
 # Engine: the specialized error carries merged, rotated cookies.
 get, _ = fake_session_server()
-with patch("requests.get", side_effect=get):
+with patch("requests.get", side_effect=get), patch("requests.post", side_effect=fake_auth_check):
     try:
         engine_mod.MuseEngine.renew_session_http(
             {"hatch_sess": OLD, "datr": "d"}, {}, wake_vm=False)
@@ -64,7 +69,7 @@ acc = app.store.add_account({"hatch_sess": OLD, "datr": "d"}, label="rot", cooki
 aid = acc["id"]
 app.store.mark(aid, False, "stale")
 get, seen = fake_session_server()
-with patch("requests.get", side_effect=get):
+with patch("requests.get", side_effect=get), patch("requests.post", side_effect=fake_auth_check):
     app._renew_and_persist(aid, wake_vm=False)
     stored = app.store.get_account(aid)
     assert stored["cookies"]["hatch_sess"] == NEW and stored["cookies"]["datr"] == "d"
@@ -76,7 +81,7 @@ print("PASS app persists rotation and the next renewal uses the new cookie")
 # Keepalive probe persists rotation without confirming the session.
 acc2 = app.store.add_account({"hatch_sess": OLD}, label="rot2", cookies_exp={})
 get, _ = fake_session_server()
-with patch("requests.get", side_effect=get):
+with patch("requests.get", side_effect=get), patch("requests.post", side_effect=fake_auth_check):
     result = app._probe_account_sync(acc2["id"])
 assert result.get("cookies_rotated") is True, result
 assert app.store.get_account(acc2["id"])["cookies"]["hatch_sess"] == NEW
@@ -91,6 +96,7 @@ page = SimpleNamespace(js=lambda script: "ready" if "readyState" in script else 
                        send=lambda *args, **kwargs: {}, close=lambda: None)
 get, _ = fake_session_server()
 with patch("requests.get", side_effect=get), \
+        patch("requests.post", side_effect=fake_auth_check), \
         patch.object(eng, "_open_page", return_value=page), \
         patch.object(eng, "_apply_cookies",
                      side_effect=lambda page_, cookies, expires: applied.append(cookies["hatch_sess"])), \
@@ -103,7 +109,7 @@ print("PASS ensure_page uses and reports the rotated cookie")
 # A non-assigned response with no changed cookie stays a non-auth failure.
 acc3 = app.store.add_account({"hatch_sess": NEW}, label="steady", cookies_exp={})
 get, _ = fake_session_server()
-with patch("requests.get", side_effect=get):
+with patch("requests.get", side_effect=get), patch("requests.post", side_effect=fake_auth_check):
     app._renew_and_persist(acc3["id"], wake_vm=False, force=True)
 after = app.store.get_account(acc3["id"])
 assert after["cookies"]["hatch_sess"] == NEW and after.get("ok") is not False

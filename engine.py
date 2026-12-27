@@ -741,6 +741,41 @@ class MuseEngine:
         return rotated
 
     @staticmethod
+    def _auth_check_renew(cur_cookies: dict, cur_exp: dict, proxy_options: dict) -> dict:
+        """叠号同款滚动续期：POST muse.ai/api/auth/check 轮换 hatch_sess(+30d) / hatch_gw(+1y)。
+
+        /api/session 只续 hatch_vml(+48h)；auth/check 的 Set-Cookie 才会把主登录 cookie 的
+        有效期往后推（hatch_sess Max-Age=2592000，hatch_gw Max-Age=31536000）。
+        请求头必须带浏览器指纹（Origin/Referer/sec-ch-ua/sec-fetch-*），否则 403 {"error":"Forbidden"}。
+        """
+        import requests
+        from store import EPHEMERAL_AUTH_COOKIES
+
+        headers = {
+            "User-Agent": "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/135.0.0.0 Safari/537.36",
+            "Origin": "https://muse.ai",
+            "Referer": "https://muse.ai/",
+            "Accept": "application/json",
+            "sec-ch-ua": '"Chromium";v="136", "Google Chrome";v="136", "Not.A/Brand";v="99"',
+            "sec-ch-ua-mobile": "?0",
+            "sec-ch-ua-platform": '"macOS"',
+            "sec-fetch-site": "same-origin",
+            "sec-fetch-mode": "cors",
+            "sec-fetch-dest": "empty",
+            "Cookie": "; ".join(f"{k}={v}" for k, v in cur_cookies.items()
+                                if v and k not in EPHEMERAL_AUTH_COOKIES),
+        }
+        try:
+            ra = requests.post("https://muse.ai/api/auth/check", headers=headers, json={},
+                               timeout=12, allow_redirects=False, **proxy_options)
+        except requests.RequestException as exc:
+            return {"ok": False, "status": None, "rotated": False,
+                    "error": f"{type(exc).__name__}"}
+        rotated = MuseEngine._harvest_response_cookies(ra, cur_cookies, cur_exp, ignore_deletions=True)
+        return {"ok": ra.status_code == 200, "status": ra.status_code, "rotated": rotated,
+                "error": None if ra.status_code == 200 else f"HTTP {ra.status_code}"}
+
+    @staticmethod
     def needs_one_tap_renewal(cookies: dict | None,
                               expires: dict | None = None,
                               now: float | None = None) -> bool:
@@ -886,7 +921,8 @@ class MuseEngine:
         """双层静默保活续签：
         1. 当 hatch_sess(<15d) / device(<15d) / one_tap(<30d) 进入续签窗口，或 /api/session 返回 401 时，
            自动调用原生 One-Tap 免密协议续签 hatch_sess (+30d) 与 __Host-hatch_one_tap (+90d)；
-        2. 调用 muse.ai/api/session 续签 hatch_vml (+48h)，并按需调用 /api/hatch/vm/wake 唤醒工作区 VM。"""
+        2. 调用 muse.ai/api/session 续签 hatch_vml (+48h)，并按需调用 /api/hatch/vm/wake 唤醒工作区 VM；
+        3. 每次保活还 POST /api/auth/check 滚动续期 hatch_sess (+30d) / hatch_gw (+1y)（叠号同款）。"""
         import requests
         from store import EPHEMERAL_AUTH_COOKIES, ONE_TAP_COOKIE, clean_auth_cookies
 
@@ -983,6 +1019,19 @@ class MuseEngine:
             rotated = MuseEngine._harvest_response_cookies(
                 r, cur_cookies, cur_exp, ignore_deletions=True) or one_tap_renewed or one_tap_pruned
             cur_cookies, cur_exp = clean_auth_cookies(cur_cookies, cur_exp)
+            # 叠号同款滚动续期：每次保活顺手 POST /api/auth/check，把 hatch_sess 续 30 天、hatch_gw 续 1 年。
+            # 这一步失败不影响本次保活结论（/api/session 已确认会话有效）。
+            try:
+                auth_check = MuseEngine._auth_check_renew(cur_cookies, cur_exp, proxy_options)
+            except Exception as auth_exc:  # noqa: BLE001
+                auth_check = {"ok": False, "rotated": False, "status": None,
+                              "error": type(auth_exc).__name__}
+            auth_check_ok = bool(auth_check.get("ok"))
+            if auth_check.get("rotated"):
+                rotated = True
+            if auth_check_ok and auth_check.get("rotated"):
+                log.info("【auth/check 滚动续期】hatch_sess 已续 30 天 / hatch_gw 1 年")
+            cur_cookies, cur_exp = clean_auth_cookies(cur_cookies, cur_exp)
             if sj.get("status") != "assigned":
                 status = sj.get("status")
                 raise MuseSessionUnavailable(
@@ -1037,6 +1086,8 @@ class MuseEngine:
                 "wake_ok": wake_ok,
                 "wake_requested": wake_requested,
                 "one_tap_renewed": one_tap_renewed,
+                "auth_check_ok": auth_check_ok,
+                "auth_check_rotated": bool(auth_check.get("rotated")),
                 "cookies": cur_cookies,
                 "cookies_exp": cur_exp,
             }
