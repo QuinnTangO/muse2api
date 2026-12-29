@@ -94,6 +94,19 @@ cp .env.example .env
 
 Magpie 会自动拉取 `/v1/models`，之后即可在供应商里选 `muse2api/muse-spark` 等模型。
 
+### 账号额度插件（`magpie-plugin/`）
+
+`magpie-plugin/` 是一个 Magpie 供应商插件（provider `muse2api-account`，显示名「Muse2API 账号」），
+把 muse2api 账号池里**每个账号**的额度显示到 Magpie 的用量页（每账号一张卡：周额度 + 额外额度）：
+
+```bash
+magpie plugin add /path/to/muse2api/magpie-plugin
+magpie plugin login muse2api-account    # 账号池里每个账号登一次：服务地址 + 管理密钥 + 账号名
+```
+
+数据来自 `GET /admin/accounts` 的 `quota`（`weekly_used_pct` 与 `raw` 原文里的周限额重置时间 / 额外额度）。
+模型推理仍走上面的 `muse2api` 供应商，这个插件只补账号额度卡。
+
 ## 导入账号 Cookie
 
 打开 `http://127.0.0.1:18610/admin`（密钥已在 `.env`，面板会自动读取），在「账号池 → 添加账号」粘贴：
