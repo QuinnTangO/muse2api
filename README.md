@@ -32,6 +32,22 @@ One-Tap 免密协议在临期时兜底。本版参照 **叠号**（`ldjx7/multi-
 
 代码：`engine.py` 的 `_auth_check_renew()`，接在 `renew_session_http()` 内。
 
+### 3. 首字提速：热页面跨请求复用 + 续期节流
+
+上游每次 chat 请求结束都会 `close_current_page()` 销毁浏览器上下文，下一次要重新冷加载整个
+muse.ai 页面（201 个资源 / 3.7MB，本机链路约 0.5MB/s → ~12–14s）。本版做了三处提速：
+
+- **热页面复用**：chat 成功后 `park_current_page()` 把页面连同浏览器上下文（cookie、内存缓存、
+  WebSocket）按账号暂存（每账号 1 个，TTL 15 分钟），下一次同账号 chat 在 `ensure_page(adopt_parked=True)`
+  时直接接回，跳过整页冷加载 → 首字 ~1.5–3s；quota / 生图 / 生视频仍用全新上下文，不吃热页
+- **`MUSE2API_FIRST_NAV_WAIT`**：默认 12s 比实际整页加载（~14s）短，会误判超时重发 `Page.navigate`
+  让耗时翻倍；本机 `.env` 设为 `25`
+- **续期节流**：`ensure_page` 的 10 分钟续期节流同时参考 store 的 `last_keepalive` / `synced_at`
+  （`engine.account_state_reader`），保活刚续过就不再重复续（省 ~9s）
+
+另外：fork 本地领先上游时更新检查不再误报「有更新」（`local_ahead`）；管理面板去掉了
+「请手动升级浏览器插件至 1.0.3」的提示条。
+
 ## 功能概览
 
 - **OpenAI 兼容接口**：`POST /v1/chat/completions`、`POST /v1/images/generations`、
@@ -105,6 +121,7 @@ Magpie 会自动拉取 `/v1/models`，之后即可在供应商里选 `muse2api/m
 | `MUSE2API_HOST` / `MUSE2API_PORT` | 监听地址与端口（默认 `127.0.0.1` / `18610`） |
 | `MUSE2API_CDP_PORT` | 浏览器 CDP 调试端口（默认 `19210`） |
 | `MUSE2API_CHROMIUM` | Chromium / Chrome 可执行文件路径 |
+| `MUSE2API_FIRST_NAV_WAIT` | 首轮导航就绪等待秒数（默认 12；链路慢建议 25） |
 | `MUSE2API_CONCURRENCY` | 最大并发生成任务数 |
 | `MUSE2API_PUBLIC_BASE` | 对外访问地址（生成结果 `url` 用；本机部署留空） |
 

@@ -153,6 +153,7 @@ app.add_middleware(CORSMiddleware,
 store = Store(CFG)
 engine = MuseEngine(CFG)
 engine.proxy_resolver = lambda aid: (store.get_account(aid) or {}).get("proxy")
+engine.account_state_reader = lambda aid: store.get_account(aid) or {}
 
 
 class ConcurrencyLock:
@@ -520,6 +521,7 @@ def safe_chat_stream(cookies: dict, prompt: str, expires: dict | None,
         last_exc = None
         leased_id = None
         slot_acquired = False
+        completed = False
         try:
             slot_acquired = GEN_LOCK.acquire(timeout=timeout)
             if not slot_acquired:
@@ -572,6 +574,7 @@ def safe_chat_stream(cookies: dict, prompt: str, expires: dict | None,
                     if cur_id:
                         store.mark(cur_id, True, "")
                         _sync_cookies(cur_id)
+                    completed = True
                     return
                 except MuseAuthError as exc:
                     last_exc = exc
@@ -596,7 +599,10 @@ def safe_chat_stream(cookies: dict, prompt: str, expires: dict | None,
             try:
                 if leased_id:
                     ACCOUNT_POOL.release(leased_id)
-                engine.close_current_page()
+                # 成功的一轮：把已就绪的页面暂存起来，下一次同账号 chat 直接复用（省 ~12s 整页冷加载）；
+                # 失败/异常路径照旧销毁上下文。
+                if not (completed and engine.park_current_page()):
+                    engine.close_current_page()
             except Exception as exc:
                 log.warning("对话清理失败: %s", type(exc).__name__)
             finally:
@@ -3527,8 +3533,9 @@ def _warmup_browser_sync():
     except Exception as exc:  # noqa: BLE001
         log.warning("【浏览器预热】预热异常: %s", exc)
     finally:
-        # Warmup runs in a worker thread; do not retain its account reservation or page.
-        engine.close_current_page()
+        # 预热好的页面暂存下来给后续同账号 chat 复用；park 失败才销毁。
+        if not engine.park_current_page():
+            engine.close_current_page()
         _clear_account_proxy()
         if acc:
             ACCOUNT_POOL.release(acc["id"])
@@ -3820,14 +3827,22 @@ def _check_update_sync(force: bool = False, _auto_upgrade: bool = False) -> dict
     except Exception:
         errors.append("远端版本文件读取失败")
     verified = bool(local_sha and remote_sha and remote_version)
-    has_update = bool((local_sha and remote_sha and local_sha != remote_sha) or
+    local_ahead = False
+    if has_git and remote_commit:
+        # fork 场景：本地 HEAD 是上游 remote 的后代（在上游之上提交了自己的定制）→ 不算「有更新」。
+        try:
+            anc = _git(["merge-base", "--is-ancestor", remote_commit, "HEAD"])
+            local_ahead = anc.returncode == 0 and local_sha != remote_sha
+        except Exception:  # noqa: BLE001
+            local_ahead = False
+    has_update = bool((local_sha and remote_sha and local_sha != remote_sha and not local_ahead) or
                       (remote_version and local_version != remote_version))
     data = {"repo_url": REPO_URL, "repo_ref": REPO_REF, "has_git": has_git,
             "local_version": local_version, "local_sha": local_sha,
             "remote_version": remote_version, "remote_sha": remote_sha, "remote_commit": remote_commit,
             "remote_msg": remote_msg, "remote_time": remote_time,
             "has_update": has_update, "up_to_date": (not has_update and not local_dirty) if verified else None,
-            "local_dirty": local_dirty,
+            "local_dirty": local_dirty, "local_ahead": local_ahead,
             "check_error": "; ".join(errors), "managed_deployment": MANAGED_DEPLOYMENT,
             "highlights": highlights, "highlights_en": highlights_en,
             "recent_commits": commits, "checked_at": int(now)}

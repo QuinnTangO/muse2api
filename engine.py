@@ -431,6 +431,9 @@ class MuseEngine:
         self._download_dirs: set[str] = set()
         self.proxy_resolver = None
         self._last_http_renew: dict[str, float] = {}
+        self._parked_pages: dict[str, dict] = {}
+        self._park_lock = threading.Lock()
+        self._parked_ttl = 900.0
         self._log = None
         os.makedirs(cfg.profile_dir, exist_ok=True)
 
@@ -554,6 +557,8 @@ class MuseEngine:
     def stop(self):
         with self._start_lock:
             self._close_page()
+            with self._park_lock:
+                self._parked_pages.clear()
             if self.browser:
                 with self._contexts_lock:
                     for ctx_id in list(self._active_contexts):
@@ -1255,12 +1260,16 @@ class MuseEngine:
         except Exception as e:  # noqa: BLE001
             log.warning("保存轮换后的 cookie 失败 %s: %s", account_id, e)
 
-    def ensure_page(self, cookies: dict, expires: dict | None = None, account_id: str | None = None):
+    def ensure_page(self, cookies: dict, expires: dict | None = None, account_id: str | None = None,
+                    adopt_parked: bool = False):
         resolver = getattr(self, "proxy_resolver", None)
         local = self._ensure_local()
         # A lease snapshots routing; a concurrent config edit must never change its exit.
         proxy = copy.deepcopy(local.proxy_snapshot if hasattr(local, "proxy_snapshot")
                               else resolver(account_id) if resolver and account_id else None)
+        if adopt_parked:
+            # 仅 chat 走热页复用：quota / 生成流程需要全新可丢弃的上下文，不吃暂存页。
+            self._adopt_parked_page(account_id, proxy)
         if (self.page is not None
                 and getattr(self._ensure_local(), "proxy_config", None) == proxy
                 and (account_id is None or getattr(self, "current_acc_id", None) == account_id)):
@@ -1276,7 +1285,20 @@ class MuseEngine:
             last_map = {}
             self._last_http_renew = last_map
         now_ts = time.time()
-        if not account_id or (now_ts - last_map.get(account_id, 0) > 600):
+        last_renew = last_map.get(account_id, 0) if account_id else 0
+        if account_id:
+            # 保活（_probe_account_sync）刚续过也算：store 的 last_keepalive / synced_at 同样代表
+            # 「会话已确认并已续期」，避免保活后 10 分钟窗口内 ensure_page 再重复续一次（4 个 HTTP 往返 ~9s）。
+            reader = getattr(self, "account_state_reader", None)
+            if reader:
+                try:
+                    _acc_now = reader(account_id) or {}
+                    last_renew = max(last_renew,
+                                     float(_acc_now.get("last_keepalive") or 0),
+                                     float(_acc_now.get("synced_at") or 0))
+                except Exception:  # noqa: BLE001
+                    pass
+        if not account_id or (now_ts - last_renew > 600):
             try:
                 renewed = self.renew_session_http(cookies, expires, wake_vm=True,
                                                   **({"proxy": proxy} if proxy else {}))
@@ -1357,6 +1379,105 @@ class MuseEngine:
     def close_current_page(self):
         """显式释放当前线程所持有的页面和隔离上下文。"""
         self._close_page()
+
+    # ---------------- 热页暂存（跨请求复用，省掉整页冷加载） ----------------
+    def park_current_page(self) -> bool:
+        """把当前线程已就绪的页面暂存给下一次同账号的 chat 请求复用。
+
+        页面连同它的 BrowserContext（cookie、内存缓存、WebSocket）一起保留；
+        不能复用（有弹窗 / 输入框不在 / 无账号）时返回 False，由调用方照旧 close。
+        """
+        page = self.page
+        local = self._ensure_local()
+        acc_id = getattr(local, "current_acc_id", None)
+        ctx_id = getattr(local, "current_context_id", None)
+        if page is None or not acc_id or not ctx_id:
+            return False
+        try:
+            state = page.js(
+                "(function(){if(document.querySelector('[role=\"dialog\"]'))return 'dialog';"
+                "if(!document.querySelector('textarea'))return 'no-ta';return 'ok';})()")
+        except Exception:  # noqa: BLE001
+            return False
+        if state != "ok":
+            return False
+        parked = {
+            "page": page,
+            "context_id": ctx_id,
+            "proxy": copy.deepcopy(getattr(local, "proxy_config", None)),
+            "relay": getattr(local, "proxy_relay", None),
+            "download_dir": getattr(local, "download_dir", None),
+            "at": time.time(),
+        }
+        evicted: list[dict] = []
+        with self._park_lock:
+            old = self._parked_pages.get(acc_id)
+            if old is not None:
+                evicted.append(old)
+            self._parked_pages[acc_id] = parked
+            for k in [k for k, v in self._parked_pages.items()
+                      if time.time() - v.get("at", 0) > self._parked_ttl]:
+                evicted.append(self._parked_pages.pop(k))
+        for item in evicted:
+            self._dispose_parked_page(item)
+        local.page = None
+        local.current_acc_id = None
+        local.current_context_id = None
+        for attr in ("proxy_config", "proxy_relay", "download_dir"):
+            if hasattr(local, attr):
+                delattr(local, attr)
+        return True
+
+    def _dispose_parked_page(self, parked: dict):
+        page = parked.get("page")
+        if page is not None:
+            try:
+                page.close()
+            except Exception:  # noqa: BLE001
+                pass
+        ctx_id = parked.get("context_id")
+        if ctx_id and self.browser:
+            try:
+                self.browser.send("Target.disposeBrowserContext", {"browserContextId": ctx_id})
+            except Exception:  # noqa: BLE001
+                pass
+            with self._contexts_lock:
+                self._active_contexts.discard(ctx_id)
+        relay = parked.get("relay")
+        if relay is not None:
+            try:
+                relay.close()
+            except Exception:  # noqa: BLE001
+                pass
+            with self._contexts_lock:
+                self._proxy_relays.discard(relay)
+        directory = parked.get("download_dir")
+        if directory:
+            shutil.rmtree(directory, ignore_errors=True)
+            with self._contexts_lock:
+                self._download_dirs.discard(directory)
+
+    def _adopt_parked_page(self, account_id: str | None, proxy) -> bool:
+        """同账号 + 同路由的暂存热页接回当前线程；否则不动（过期/不匹配的就地释放）。"""
+        if not account_id or self.page is not None:
+            return False
+        with self._park_lock:
+            parked = self._parked_pages.pop(account_id, None)
+        if parked is None:
+            return False
+        if parked.get("proxy") != proxy or time.time() - parked.get("at", 0) > self._parked_ttl:
+            self._dispose_parked_page(parked)
+            return False
+        local = self._ensure_local()
+        local.page = parked["page"]
+        local.current_acc_id = account_id
+        local.current_context_id = parked["context_id"]
+        local.proxy_config = parked["proxy"]
+        if parked.get("relay") is not None:
+            local.proxy_relay = parked["relay"]
+        if parked.get("download_dir") is not None:
+            local.download_dir = parked["download_dir"]
+        return True
 
     def refresh(self, cookies: dict, expires: dict | None = None, account_id: str | None = None):
         self._close_page()
@@ -2477,7 +2598,7 @@ class MuseEngine:
         回复结束/中断后清理临时文件；纯文本调用保持原路径、零额外开销。
         """
         timeout = int(timeout or getattr(self.cfg, "chat_timeout", 300))
-        self.ensure_page(cookies, expires, account_id=account_id)
+        self.ensure_page(cookies, expires, account_id=account_id, adopt_parked=True)
         self.reset_thread(for_chat=True)
         refs = list(reference_images or [])
         upload = self._attach_images(refs) if refs else None
